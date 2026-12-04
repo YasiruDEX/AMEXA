@@ -674,8 +674,10 @@ def schedule(background: bool = False):
                                                  minute=minute, timezone=TIMEZONE, jitter=BREAK_JITTER_SECONDS),
                           args=[kind], id=f"{kind}-{t}", misfire_grace_time=300)
             log.info("Scheduled %s at %02d:%02d (%s, %s)", kind, hour, minute, SCHEDULE_DAYS, TIMEZONE)
+    import celebrations
     for func, times, days, args, label in (
-            (scheduled_juice, JUICE_TIMES, "mon-fri", [], "juice reminder"),):
+            (scheduled_juice, JUICE_TIMES, "mon-fri", [], "juice reminder"),
+            *((f, t, d, [], lbl) for f, t, d, lbl in celebrations.jobs())):
         for t in time_list(times):
             try:
                 hour, minute = parse_time(t)
@@ -691,11 +693,16 @@ def schedule(background: bool = False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--now", choices=["lunch", "tea", "juice"], help="send one message immediately and exit")
+    parser.add_argument("--now", choices=["lunch", "tea", "juice", "birthday-reminder", "birthday-wish", "celebrations"], help="send one message immediately and exit")
     args = parser.parse_args()
     if not WEBHOOK_URL:
         raise SystemExit("GOOGLE_CHAT_WEBHOOK_URL is not set")
-    if args.now == "juice":
+    if args.now in ("birthday-reminder", "birthday-wish", "celebrations"):
+        import celebrations
+        {"birthday-reminder": celebrations.scheduled_birthday_reminder,
+         "birthday-wish": celebrations.scheduled_birthday_wish,
+         "celebrations": celebrations.scheduled_celebrations}[args.now]()
+    elif args.now == "juice":
         payload = juice_payload()
         log.info(send_payload(payload) if payload else "No juice in the sheet for today; nothing sent")
     elif args.now:
