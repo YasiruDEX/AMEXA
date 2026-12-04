@@ -28,9 +28,39 @@ CELEBRATION_TIMES = os.getenv("CELEBRATION_TIMES", "09:15")
 DONE_VALUES = {"true", "yes", "done", "y", "1", "x", "✓", "✔"}
 
 
-def _sheet_url(gid_or_url: str) -> str:
-    """Accept a full URL or just a tab gid (same spreadsheet as MENU_SHEET_URL)."""
+_tabs_cache = {}
+
+
+def sheet_tabs():
+    """[(name, gid)] of the MENU_SHEET_URL spreadsheet, in tab order."""
+    m = re.search(r"/spreadsheets/d/([\w-]+)", agent.MENU_SHEET_URL)
+    if not m:
+        return []
+    if m.group(1) not in _tabs_cache:
+        r = requests.get(f"https://docs.google.com/spreadsheets/d/{m.group(1)}/htmlview", timeout=(10, 30))
+        r.raise_for_status()
+        _tabs_cache[m.group(1)] = re.findall(r'items\.push\(\{name: "([^"]*)".*?gid: "(-?\d+)"', r.text)
+    return _tabs_cache[m.group(1)]
+
+
+def find_tab(keyword: str, position: int) -> str:
+    """gid of the tab whose name contains `keyword`, else the tab at `position` (1-based)."""
+    try:
+        tabs = sheet_tabs()
+    except Exception:
+        log.exception("Could not list the sheet's tabs")
+        return ""
+    for name, gid in tabs:
+        if keyword in name.lower():
+            return gid
+    return tabs[position - 1][1] if len(tabs) >= position else ""
+
+
+def _sheet_url(gid_or_url: str, keyword: str = "", position: int = 0) -> str:
+    """A full URL, a tab gid, or (empty) the tab found by name/position in MENU_SHEET_URL."""
     value = (gid_or_url or "").strip()
+    if not value and keyword:
+        value = find_tab(keyword, position)
     if value.isdigit():
         m = re.search(r"/spreadsheets/d/([\w-]+)", agent.MENU_SHEET_URL)
         if not m:
@@ -39,8 +69,8 @@ def _sheet_url(gid_or_url: str) -> str:
     return agent._menu_csv_url(value) if value else ""
 
 
-def _rows(source: str):
-    url = _sheet_url(source)
+def _rows(source: str, keyword: str = "", position: int = 0):
+    url = _sheet_url(source, keyword, position)
     if not url:
         return []
     r = requests.get(url, timeout=(10, 30))
@@ -77,7 +107,7 @@ def _birthday_in(born: date, year: int) -> date:
 def birthdays():
     """[(name, birth date)] from the birthday tab."""
     out = []
-    for row in _rows(BIRTHDAY_SHEET_URL):
+    for row in _rows(BIRTHDAY_SHEET_URL, "birth", 2):
         name, born = _col(row, "name"), parse_date(_col(row, "birth", "date"))
         if name and born:
             out.append((name, born))
@@ -146,7 +176,7 @@ def wish_text(name: str) -> str:
 def open_celebrations():
     """Celebration rows whose status is not ticked, oldest first."""
     items = []
-    for row in _rows(CELEBRATION_SHEET_URL):
+    for row in _rows(CELEBRATION_SHEET_URL, "celebrat", 3):
         reason = _col(row, "reason", "celebration")
         if not reason or _col(row, "status", "done").lower() in DONE_VALUES:
             continue
@@ -254,9 +284,11 @@ def scheduled_celebrations() -> None:
 def jobs():
     """(func, times, days, label) for agent.schedule()."""
     out = []
-    if BIRTHDAY_SHEET_URL:
+    if not agent.MENU_SHEET_URL and not (BIRTHDAY_SHEET_URL or CELEBRATION_SHEET_URL):
+        return out
+    if BIRTHDAY_SHEET_URL.lower() not in agent.OFF_VALUES:
         out += [(scheduled_birthday_reminder, BIRTHDAY_REMINDER_TIMES, "mon-fri", "birthday reminder"),
                 (scheduled_birthday_wish, BIRTHDAY_WISH_TIMES, "mon-sun", "birthday wish")]
-    if CELEBRATION_SHEET_URL:
+    if CELEBRATION_SHEET_URL.lower() not in agent.OFF_VALUES:
         out.append((scheduled_celebrations, CELEBRATION_TIMES, "mon", "celebrations reminder"))
     return out
