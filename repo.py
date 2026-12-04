@@ -1,4 +1,7 @@
-"""Read-only facts about the wso2/agent-manager GitHub repo, for question buttons and /chat."""
+"""Read-only facts about the team's GitHub repos, for question buttons and /chat.
+
+Counts cover all repos in REPOS. Anyone named in an answer (leaderboards, last commit,
+latest PR) must be a contributor of LEADERBOARD_REPO (wso2/agent-manager)."""
 import logging
 import os
 import random
@@ -10,11 +13,18 @@ import requests
 
 log = logging.getLogger("break-bot")
 
-REPO = "wso2/agent-manager"
-REPO_URL = f"https://github.com/{REPO}"
+LEADERBOARD_REPO = "wso2/agent-manager"
+PRIVATE_REPOS = [
+    "wso2-enterprise/agent-platform",
+    "wso2-enterprise/wso2cloud-deployment",
+    "wso2-enterprise/wso2cloud",
+]
 API = "https://api.github.com"
-# Optional: only raises the API rate limit (60/hour without it). The repo is public.
+# Needs read access to the wso2-enterprise repos; without it only agent-manager is used.
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
+REPOS = [LEADERBOARD_REPO] + (PRIVATE_REPOS if GITHUB_TOKEN else [])
+REPO = LEADERBOARD_REPO
+REPO_URL = f"https://github.com/{REPO}"
 CACHE_SECONDS = 300
 _cache = {}
 
@@ -35,7 +45,27 @@ def _get(path: str, **params):
 
 
 def _search(kind: str, q: str, **params):
-    return _get("/search/issues", q=f"repo:{REPO} {kind} {q}".strip(), **params)
+    repos = " ".join(f"repo:{r}" for r in REPOS)
+    return _get("/search/issues", q=f"{repos} {kind} {q}".strip(), **params)
+
+
+def _team():
+    """Logins of all non-bot agent-manager contributors (the leaderboard pool)."""
+    people = set()
+    for page in range(1, 6):
+        batch = _get(f"/repos/{LEADERBOARD_REPO}/contributors", per_page=100, page=page)
+        people |= {c["login"].lower() for c in batch if not c["login"].endswith("[bot]")}
+        if len(batch) < 100:
+            break
+    return people
+
+
+def _on_team(login: str) -> bool:
+    return bool(login) and login.lower() in _team()
+
+
+def _repo_of(item) -> str:
+    return item["repository_url"].split("/repos/", 1)[1]
 
 
 def _count(kind: str, q: str) -> int:
@@ -51,15 +81,26 @@ def _ago(iso: str) -> str:
     return "today" if days == 0 else ("yesterday" if days == 1 else f"{days} days ago")
 
 
-def _week_commits():
-    """Last 7 days of non-merge commits on the default branch (up to 500)."""
-    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+def _repo_commits(repo: str, since: str):
     commits = []
     for page in range(1, 6):
-        batch = _get(f"/repos/{REPO}/commits", since=since, per_page=100, page=page)
+        try:
+            batch = _get(f"/repos/{repo}/commits", since=since, per_page=100, page=page)
+        except requests.HTTPError:
+            log.warning("Skipping %s (no access?)", repo)
+            break
         commits += batch
         if len(batch) < 100:
             break
+    return commits
+
+
+def _week_commits():
+    """Last 7 days of non-merge commits on each repo's default branch (up to 500 per repo)."""
+    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    commits = []
+    for r in REPOS:
+        commits += _repo_commits(r, since)
     return [c for c in commits if len(c.get("parents", [])) < 2]
 
 
@@ -71,9 +112,9 @@ def top_committer():
     commits = _week_commits()
     if not commits:
         return "🏆 No commits this week. Suspiciously quiet."
-    counts = Counter(_login(c) for c in commits if not _login(c).endswith("[bot]")).most_common(3)
+    counts = Counter(_login(c) for c in commits if _on_team(_login(c))).most_common(3)
     if not counts:
-        return "🏆 Only bots committed this week."
+        return "🏆 No agent-manager folks committed this week."
     best, n = counts[0]
     rest = ", ".join(f"{u} ({c})" for u, c in counts[1:])
     return f"🏆 *Top committer this week:* {best} with {n} commits" + (f". Runners up: {rest}" if rest else "")
@@ -85,16 +126,23 @@ def commits_this_week():
 
 
 def contributors_this_week():
-    people = {_login(c) for c in _week_commits()} - {""}
-    people = {p for p in people if not p.endswith("[bot]")}
+    people = {_login(c).lower() for c in _week_commits() if _on_team(_login(c))}
     return f"👥 *People who committed this week:* {len(people)}"
 
 
 def last_commit():
-    recent = _get(f"/repos/{REPO}/commits", per_page=20)
-    c = next((x for x in recent if len(x.get("parents", [])) < 2), recent[0])
+    recent = []
+    for r in REPOS:
+        try:
+            recent += [(r, c) for c in _get(f"/repos/{r}/commits", per_page=20)]
+        except requests.HTTPError:
+            log.warning("Skipping %s (no access?)", r)
+    recent = [(r, c) for r, c in recent if len(c.get("parents", [])) < 2 and _on_team(_login(c))]
+    if not recent:
+        return "🕒 No recent commits from the team."
+    r, c = max(recent, key=lambda rc: rc[1]["commit"]["author"]["date"])
     msg = c["commit"]["message"].splitlines()[0]
-    return f"🕒 *Latest commit:* \"{msg}\" by {_login(c)}, {_ago(c['commit']['author']['date'])}"
+    return f"🕒 *Latest commit:* \"{msg}\" by {_login(c)} in {r}, {_ago(c['commit']['author']['date'])}"
 
 
 def open_issues():
@@ -128,7 +176,7 @@ def prs_opened_week():
 
 def top_pr_author():
     items = _search("is:pr", f"created:>={_week_ago()}", per_page=100)["items"]
-    counts = Counter(i["user"]["login"] for i in items if not i["user"]["login"].endswith("[bot]"))
+    counts = Counter(i["user"]["login"] for i in items if _on_team(i["user"]["login"]))
     if not counts:
         return "✍️ No PRs opened this week yet."
     user, n = counts.most_common(1)[0]
@@ -137,7 +185,7 @@ def top_pr_author():
 
 def top_merger():
     items = _search("is:pr", f"is:merged merged:>={_week_ago()}", per_page=100)["items"]
-    counts = Counter(i["user"]["login"] for i in items if not i["user"]["login"].endswith("[bot]"))
+    counts = Counter(i["user"]["login"] for i in items if _on_team(i["user"]["login"]))
     if not counts:
         return "🎯 No PRs merged this week yet."
     user, n = counts.most_common(1)[0]
@@ -149,7 +197,7 @@ def _one(kind, q, sort, order, label, icon):
     if not items:
         return f"{icon} Nothing found for that one."
     i = items[0]
-    return f"{icon} *{label}:* #{i['number']} {i['title']} ({_ago(i['created_at'])})"
+    return f"{icon} *{label}:* {_repo_of(i)}#{i['number']} {i['title']} ({_ago(i['created_at'])})"
 
 
 def oldest_open_issue():
@@ -165,7 +213,7 @@ def hottest_issue():
     if not items:
         return "🔥 No open issues."
     i = items[0]
-    return f"🔥 *Most discussed open issue:* #{i['number']} {i['title']} ({i['comments']} comments)"
+    return f"🔥 *Most discussed open issue:* {_repo_of(i)}#{i['number']} {i['title']} ({i['comments']} comments)"
 
 
 def oldest_open_pr():
@@ -173,11 +221,12 @@ def oldest_open_pr():
 
 
 def latest_merged_pr():
-    items = _search("is:pr", "is:merged", sort="updated", order="desc", per_page=1)["items"]
+    items = _search("is:pr", "is:merged", sort="updated", order="desc", per_page=30)["items"]
+    items = [i for i in items if _on_team(i["user"]["login"])]
     if not items:
-        return "🔀 No merged PRs found."
+        return "🔀 No merged PRs from the team found."
     i = items[0]
-    return f"🔀 *Latest merged PR:* #{i['number']} {i['title']} by {i['user']['login']}"
+    return f"🔀 *Latest merged PR:* {_repo_of(i)}#{i['number']} {i['title']} by {i['user']['login']}"
 
 
 def latest_release():
@@ -194,11 +243,18 @@ def stars():
 
 
 def top_contributor():
-    c = _get(f"/repos/{REPO}/contributors", per_page=3)
-    people = [x for x in c if not x["login"].endswith("[bot]")]
-    if not people:
+    totals = Counter()
+    for r in REPOS:
+        try:
+            for x in _get(f"/repos/{r}/contributors", per_page=100):
+                if _on_team(x["login"]):
+                    totals[x["login"]] += x["contributions"]
+        except requests.HTTPError:
+            log.warning("Skipping %s (no access?)", r)
+    if not totals:
         return "👑 No contributors found."
-    return f"👑 *All-time top contributor:* {people[0]['login']} with {people[0]['contributions']} commits"
+    user, n = totals.most_common(1)[0]
+    return f"👑 *All-time top contributor:* {user} with {n} commits across our repos"
 
 
 # key -> (button label, answer function)
@@ -237,7 +293,7 @@ def answer(key: str) -> str:
     if key not in QUESTIONS:
         raise ValueError(f"unknown repo question: {key}")
     try:
-        return f"{QUESTIONS[key][1]()}\n🔗 {REPO_URL}"
+        return QUESTIONS[key][1]()
     except Exception:
         log.exception("GitHub lookup failed for %s", key)
         return "🤖 Couldn't reach GitHub just now. Try again in a bit."
