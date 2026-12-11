@@ -2,7 +2,7 @@
 
 <h1 align="center">AMEXA</h1>
 
-<p align="center"><b>An open-source AI agent that runs everyday HR tasks for your team through Google Chat.</b></p>
+<p align="center"><b>An open-source bot that runs everyday HR tasks for your team through Google Chat.</b></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License"></a>
@@ -13,7 +13,7 @@
 
 > ⚠️ **Alpha.** AMEXA is at `1.0.0-alpha`. Configuration names and message formats may still change before 1.0.0.
 
-AMEXA is a friendly office assistant that lives in your team's Google Chat space. It posts meal and break reminders straight from a Google Sheet, warns about rain before the evening commute, answers questions through tappable buttons, shares live stats from a GitHub repository, and posts announcements when you ask it to. It is built with FastAPI, LangChain and any OpenAI-compatible model.
+AMEXA is a friendly office assistant that lives in your team's Google Chat space. It posts meal and break reminders straight from a Google Sheet, warns about rain before the evening commute, answers questions through tappable buttons, shares live stats from a GitHub repository, and posts announcements when you ask it to. It is built with FastAPI and a large pool of message templates, no AI needed.
 
 ## Contents
 
@@ -32,12 +32,12 @@ AMEXA is a friendly office assistant that lives in your team's Google Chat space
 |---|---|---|
 | **09:30** | ☀️ Morning hello with 3 question buttons (*What's for lunch?*, *Any juice today?*, one repo question) | Team |
 | **09:55** | 🧃 Juice reminder, only when the sheet has a juice for today | Team |
-| **12:30** | 🍛 AI-written lunch reminder with today's lunch in a card | Team |
+| **12:30** | 🍛 Lunch reminder (from templates) with today's lunch in a card | Team |
 | **13:30** | 🚗 Commute booking reminder with an evening rain forecast | Commute |
-| **15:30** | ☕ AI-written tea reminder with today's tea in a card | Team |
+| **15:30** | ☕ Tea reminder (from templates) with today's tea in a card | Team |
 | **Fri 16:30** | 🏁 Friendly "don't rush home yet" nudge | Team |
 
-- **Menus are always exact.** Items are copied word for word from the sheet, never rewritten by the AI.
+- **Menus are always exact.** Items are copied word for word from the sheet, never rewritten.
 - **Ask with a tap.** Question buttons answer from the sheet or GitHub and post the answer to the group.
 - **Surprise questions.** Other messages randomly carry 1 or 2 questions about meals still ahead today, plus one repo question.
 - **Repo insights.** 21 read-only questions about [wso2/agent-manager](https://github.com/wso2/agent-manager): best committer this week, open issues, PRs merged and more.
@@ -52,7 +52,7 @@ git clone https://github.com/YasiruDEX/AMEXA.git
 cd AMEXA
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env   # then set OPENAI_API_KEY and GOOGLE_CHAT_WEBHOOK_URL
+cp .env.example .env   # then set GOOGLE_CHAT_WEBHOOK_URL
 python main.py          # API on :8000 plus the scheduler
 ```
 
@@ -69,7 +69,7 @@ Get a Google Chat webhook from the space menu: **Apps & integrations → Webhook
 ```
 Google Sheet ──▶ ┌──────────────┐ ──webhook──▶ Google Chat (team)
 GitHub API  ──▶ │    AMEXA      │ ──webhook──▶ Google Chat (commute)
-Open-Meteo  ──▶ │ FastAPI + LLM │
+Open-Meteo  ──▶ │ FastAPI + tmpl│
                  └──────────────┘
                    ▲          ▲
           GET /ask?q=…     POST /chat
@@ -130,7 +130,7 @@ Lunch and tea drafts vary between plain nudges, dry observations, food opinions,
 
 `SEND_GIF=true` enables curated GIF selection with `GIF_CHANCE=0.2` per eligible reminder. GIFs never occur on consecutive lunch/tea reminders and URLs used in the last six break reminders are excluded. Consequently the actual GIF frequency is lower than 20%, especially with a small collection. Existing `LUNCH_GIF_URLS` and `TEA_GIF_URLS` are used. Random Giphy search settings are no longer used.
 
-Generate a review without posting: `.venv/bin/python preview_personality.py`. This uses the configured AI provider (normal API charges apply), the public meal sheet, and isolated temporary memory. It produces `previews/two_week.html` and `previews/two_week.json` for the next ten weekdays. It proposes GIFs enabled without changing `.env`; it never calls the Google Chat send endpoint. Run tests with `.venv/bin/python -m unittest discover -s tests -v`.
+Generate a review without posting: `.venv/bin/python preview_personality.py`. This uses the message templates, the public meal sheet, and isolated temporary memory. It produces `previews/two_week.html` and `previews/two_week.json` for the next ten weekdays. It proposes GIFs enabled without changing `.env`; it never calls the Google Chat send endpoint. Run tests with `.venv/bin/python -m unittest discover -s tests -v`.
 
 The changes are local until the agent is restarted or redeployed. Existing `.env` values are preserved. If GIFs are disabled there, they stay disabled until explicitly enabled. Posting failures are not retried with fallback messages because delivery might already have succeeded. No scheduler catch-up outside the existing five-minute misfire grace window is added.
 
@@ -140,7 +140,6 @@ The changes are local until the agent is restarted or redeployed. Existing `.env
 
 | Variable | Description |
 |---|---|
-| `OPENAI_API_KEY` | OpenAI API key |
 | `GOOGLE_CHAT_WEBHOOK_URL` | Incoming webhook of the team group |
 
 **Schedule & tone**
@@ -159,9 +158,7 @@ The changes are local until the agent is restarted or redeployed. Existing `.env
 | `SCHEDULE_DAYS` | `mon-fri` | Days for the lunch and tea messages |
 | `SKIP_WEEKENDS` | `true` | Blocks every scheduled message on Saturday and Sunday |
 | `TEAM_NAME` | `Agent Manager Team` | Team name used in messages |
-| `VIBE` | `casual, dry and witty like a dev teammate, generous with food emojis` | Tone of the AI messages |
-| `OPENAI_MODEL` | `gpt-4o-mini` | |
-| `ALLOW_STATIC_FALLBACK` | `false` | Send a fixed backup message if AI generation fails |
+| `VIBE` | `casual, dry and witty like a dev teammate, generous with food emojis` | Shown in chat replies about the schedule |
 
 **Menu, GIFs & commute**
 
@@ -189,7 +186,6 @@ The changes are local until the agent is restarted or redeployed. Existing `.env
 | `JUICE_TIMES` | `09:55` | Juice reminder, only when the sheet has a juice for today |
 | `GIF_CHANCE` | `0.2` | Chance of a GIF when `SEND_GIF=true` |
 | `BREAK_JITTER_SECONDS` | `180` | Lunch/tea are delayed by 0 to this many seconds |
-| `LLM_BASE_URL` | — | Any OpenAI-compatible endpoint; `gsk_` keys use Groq automatically |
 
 ## Deployment
 

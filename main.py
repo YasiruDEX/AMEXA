@@ -16,8 +16,6 @@ import agent
 import persona
 
 log = logging.getLogger("break-bot")
-_sessions: Dict[str, List[Any]] = {}
-MAX_HISTORY = 20
 
 
 class ChatRequest(BaseModel):
@@ -50,76 +48,28 @@ def schedule_summary() -> str:
             f"({agent.SCHEDULE_DAYS}, {agent.TIMEZONE}). Vibe: {agent.VIBE}.")
 
 
-def chat_with_agent(message: str, session_id: str, context: Optional[Dict[str, Any]]) -> str:
-    from langchain.agents import AgentExecutor, create_tool_calling_agent
-    from langchain_core.messages import AIMessage, HumanMessage
-    from langchain_core.prompts import ChatPromptTemplate
-    from langchain_core.tools import tool
-    from langchain_openai import ChatOpenAI
-
-    @tool
-    def get_schedule() -> str:
-        """Get the configured lunch/tea times, days, timezone and vibe."""
-        return schedule_summary()
-
-    @tool
-    def get_today_menu() -> str:
-        """Get today's breakfast, lunch and tea items from the menu sheet."""
-        return (f"Breakfast: {agent.get_today_menu('breakfast') or 'not set'}; "
-                f"Lunch: {agent.get_today_menu('lunch') or 'not set'}; "
-                f"Tea: {agent.get_today_menu('tea') or 'not set'}")
-
-    @tool
-    def trigger_break_message(kind: str) -> str:
-        """Immediately generate and post a break message to the team. kind must be 'lunch' or 'tea'."""
-        if kind not in ("lunch", "tea"):
-            return "kind must be 'lunch' or 'tea'"
-        agent.run_break(kind)
-        return f"{kind} message posted"
-
-    tools = [get_schedule, get_today_menu, trigger_break_message]
-    prompt = ChatPromptTemplate.from_messages([
-        ("system",
-         "{character}\n"
-         "You are the break-time bot for the '{team}' Google Chat group. Chat with the user in character "
-         "(short, dry, helpful). You only handle food: today's menu (breakfast, juice, lunch, tea), "
-         "the lunch/tea/juice schedule, and triggering lunch/tea messages when asked. Politely decline "
-         "anything else (no custom messages, announcements, GitHub or repo questions).\n"
-         "- Never use em dashes (—) or en dashes (–).\n"
-         "- When asked about the menu, call get_today_menu and quote the items exactly as returned; never shorten or rename dishes.\n"
-         "Extra context: {context}"),
-        ("placeholder", "{history}"),
-        ("human", "{input}"),
-        ("placeholder", "{agent_scratchpad}"),
-    ])
-    llm = agent.make_llm()
-    executor = AgentExecutor(agent=create_tool_calling_agent(llm, tools, prompt), tools=tools)
-    history = _sessions.setdefault(session_id, [])
-    out = executor.invoke({"input": message, "history": history, "team": agent.TEAM_NAME,
-                           "character": persona.CHARACTER, "context": context or {}})["output"]
-    history.extend([HumanMessage(message), AIMessage(out)])
-    del history[:-MAX_HISTORY]
-    return out
-
-
-def chat_without_llm(message: str) -> str:
-    """Keyword fallback when no OpenAI key is configured."""
+def chat_reply(message: str) -> str:
+    """Keyword-based replies (no AI): send lunch/tea, menu questions, schedule."""
     text = message.lower()
     for kind in ("lunch", "tea"):
         if kind in text and any(w in text for w in ("send", "trigger", "post", "now")):
             agent.run_break(kind)
             return f"Posted a {kind} message to the group ✅"
-    return ("OPENAI_API_KEY isn't set, so I'm in basic mode. Try 'send lunch now', "
-            "or 'send tea now'. " + schedule_summary())
+    if any(w in text for w in ("when", "what time", "schedule")):
+        return schedule_summary()
+    asked = [k for k in ("breakfast", "juice", "lunch", "tea") if k in text]
+    if any(w in text for w in ("menu", "food", "eat")) and not asked:
+        asked = ["breakfast", "juice", "lunch", "tea"]
+    if asked:
+        return "\n".join(agent.answer_question(k) for k in asked)
+    return ("I only do food, machanla. Try 'what's for lunch?', 'any juice today?', "
+            "'send tea now' or 'when is lunch?'.")
 
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest) -> ChatResponse:
     try:
-        if agent.OPENAI_API_KEY:
-            reply = chat_with_agent(req.message, req.session_id or "default", req.context)
-        else:
-            reply = chat_without_llm(req.message)
+        reply = chat_reply(req.message)
     except Exception as e:
         log.exception("chat failed")
         reply = f"Sorry, something went wrong: {e}"

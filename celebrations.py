@@ -1,13 +1,14 @@
 """Birthdays (sheet tab 2) and team celebrations (sheet tab 3).
 
 - Birthday eve reminder in the morning (a Friday reminder also covers Sat, Sun and Mon).
-- A personalised AI birthday wish on the day itself (weekends too).
+- A birthday wish from templates on the day itself (weekends too).
 - Monday morning list of celebrations whose status box is not ticked.
 """
 import csv
 import io
 import logging
 import os
+import random
 import re
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -16,6 +17,7 @@ import requests
 
 import agent
 import persona
+import templates
 
 log = logging.getLogger("break-bot")
 
@@ -142,35 +144,15 @@ def reminder_text(today: date = None, people=None):
                          f"({day.strftime('%d %B')}).")
     if not lines:
         return None
-    return persona.sign("Heads up, " + agent.TEAM_NAME + "!\n" + "\n".join(lines)
-                        + "\nGet the card and the cake sorted 🤫")
+    return persona.sign(templates.pick(templates.BIRTHDAY_REMINDER_INTROS) + "\n" + "\n".join(lines)
+                        + "\n" + random.choice(templates.BIRTHDAY_REMINDER_OUTROS))
 
 
 def wish_text(name: str) -> str:
-    """A personalised AI birthday wish; a warm static wish if the AI is unavailable."""
-    first = name.split()[0]
-    if agent.OPENAI_API_KEY:
-        try:
-            from langchain_core.prompts import ChatPromptTemplate
-            now = datetime.now(ZoneInfo(agent.TIMEZONE))
-            prompt = ChatPromptTemplate.from_messages([
-                ("system", "{persona}\n\nTask: write a birthday wish to {name} (call them {first}) from the whole "
-                           "team '{team}' in the team chat. Personal, warm and a little witty, like a teammate who "
-                           "likes them. Two short sentences at most. Start with 🎉 and use at most 3 emojis. Never "
-                           "mention age. No em or en dashes. Don't sign it or mention your own name. "
-                           "Reply with the message text only."),
-                ("human", "Write it now."),
-            ])
-            text = (prompt | agent.make_llm(temperature=1.0)).invoke({
-                "persona": persona.persona_brief("birthday", now), "name": name, "first": first,
-                "team": agent.TEAM_NAME}).content.strip().strip('"')
-            if first.lower() in text.lower():
-                persona.remember("birthday", text)
-                return persona.sign(agent.clean(text))
-        except Exception:
-            log.exception("AI birthday wish failed for %s", name)
-    return persona.sign(f"🎉 Happy birthday, {first}! Wishing you a brilliant year ahead from all of "
-                        f"{agent.TEAM_NAME} 🎂")
+    """A birthday wish from the template pool."""
+    text = templates.pick(templates.BIRTHDAY, first=name.split()[0])
+    persona.remember("birthday", text)
+    return persona.sign(agent.clean(text))
 
 
 def open_celebrations():
@@ -184,63 +166,8 @@ def open_celebrations():
     return sorted(items, key=lambda x: x[0] or date.max)
 
 
-CELEBRATION_INTROS = [
-    "🎊 Aney {team}, new week, and these treats are still pending machan",
-    "🎉 Monday roll call, {team}! We still owe the team a few celebrations, no?",
-    "🥳 Good morning {team}! Before the sprint eats the week, these celebrations are still on the list",
-    "🍰 {team}, the cake debt register is open again machanla",
-    "🎊 Shall we sort these out this week, {team}? Still pending",
-]
-CELEBRATION_OUTROS = [
-    "Let's get it done before Friday, shall we? 😄",
-    "Kiribath, cake, anything. Just make it happen 🙌",
-    "Team is waiting, no pressure 😉",
-    "Pick a day and tell the group 🎂",
-]
-
-
 def _celebration_lines(grouped) -> str:
     return "\n".join(f"• {reason}: *{_names(who)}*" for reason, who in grouped.items())
-
-
-CELEBRATION_ANGLES = [
-    "treat it like a friendly debt collector chasing the cake debt",
-    "hype it like the office is hungry for kiribath and cake",
-    "a gentle aunty-style nudge, caring but persistent",
-    "sprint stand-up style: these are the open tickets for the week",
-    "Monday blues cure: a celebration is exactly what the week needs",
-    "playful peer pressure, the whole team is watching",
-    "like a cricket commentator calling out who's up next to bat",
-]
-
-
-def _ai_celebration_text(lines: str):
-    if not agent.OPENAI_API_KEY:
-        return None
-    try:
-        from langchain_core.prompts import ChatPromptTemplate
-        now = datetime.now(ZoneInfo(agent.TIMEZONE))
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", "{persona}\n\nTask: write the Monday morning reminder for team '{team}' that these team "
-                       "celebrations are still pending (each person listed owes the team that celebration):\n"
-                       "{lines}\n\nWrite ONE opening line (max 18 words, start with one celebration emoji) and ONE "
-                       "closing line (max 12 words) with a warm, playful Sri Lankan office vibe; use exactly one of these Sri Lankan words: {word}. "
-                       "Never mention dates. No em or en dashes. Don't "
-                       "repeat the list. Never name any person (the list already does). After the emoji, the opening line's first word must be '{start}'. Never start with 'Just a' or 'Friendly reminder'. Angle for this one: {angle}. Reply with exactly two lines separated by a newline: the opening line, then the closing line."),
-            ("human", "Write it now."),
-        ])
-        out = (prompt | agent.make_llm(temperature=1.1)).invoke({
-            "persona": persona.persona_brief("celebrations", now), "team": agent.TEAM_NAME,
-            "lines": lines, "angle": __import__("random").choice(CELEBRATION_ANGLES), "start": __import__("random").choice(["Monday", "Okay", "Right", "Team", "Quick", "Good", "So", "Cake", "Before", "New", "Listen", "Attention"]), "word": __import__("random").choice(["machan", "aney", "no?", "shall we?", "ado", "machanla"])}).content.strip()
-        parts = [p.strip().strip('"') for p in out.splitlines() if p.strip()]
-        if parts:
-            import random
-            persona.remember("celebrations", parts[0])
-            closing = parts[-1] if len(parts) >= 2 else random.choice(CELEBRATION_OUTROS)
-            return f"{parts[0]}\n{lines}\n{closing}"
-    except Exception:
-        log.exception("AI celebrations text failed")
-    return None
 
 
 def celebrations_text(items=None):
@@ -253,9 +180,8 @@ def celebrations_text(items=None):
     for _, reason, who in items:
         grouped.setdefault(reason, []).append(who or "someone")
     lines = _celebration_lines(grouped)
-    text = _ai_celebration_text(lines) or (
-        random.choice(CELEBRATION_INTROS).format(team=agent.TEAM_NAME) + "\n" + lines + "\n"
-        + random.choice(CELEBRATION_OUTROS))
+    text = (templates.pick(templates.CELEBRATION_INTROS) + "\n" + lines + "\n"
+            + random.choice(templates.CELEBRATION_OUTROS))
     return persona.sign(agent.clean(text))
 
 

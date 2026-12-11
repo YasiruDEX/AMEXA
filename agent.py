@@ -1,4 +1,4 @@
-"""Break-time bot: a LangChain agent that posts lunch & tea reminders to Google Chat."""
+"""Break-time bot: posts template-based lunch & tea reminders to Google Chat (no AI)."""
 import argparse
 import csv
 import io
@@ -19,28 +19,17 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import persona  # noqa: E402  (reads env after load_dotenv)
+import templates  # noqa: E402
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("break-bot")
 
 WEBHOOK_URL = os.getenv("GOOGLE_CHAT_WEBHOOK_URL", "")
-# LLM: OpenAI or any OpenAI-compatible provider. A Groq key (gsk_...) is detected automatically.
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "") or os.getenv("GROQ_API_KEY", "")
-IS_GROQ = OPENAI_API_KEY.startswith("gsk_")
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1" if IS_GROQ else "") or None
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "openai/gpt-oss-120b" if IS_GROQ else "gpt-4o-mini")
-
-
-def make_llm(**kwargs):
-    """Chat model for the configured provider (OpenAI by default, Groq if a gsk_ key is set)."""
-    from langchain_openai import ChatOpenAI
-    return ChatOpenAI(model=OPENAI_MODEL, api_key=OPENAI_API_KEY, base_url=LLM_BASE_URL, **kwargs)
 LUNCH_TIMES = os.getenv("LUNCH_TIMES", "12:30")
 TEA_TIMES = os.getenv("TEA_TIMES", "15:30")
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Colombo")
 SCHEDULE_DAYS = os.getenv("SCHEDULE_DAYS", "mon-fri")
 VIBE = os.getenv("VIBE", "casual, dry and witty like a dev teammate, generous with food emojis")
 TEAM_NAME = os.getenv("TEAM_NAME", "Agent Manager Team")
-# Static messages are only used if explicitly enabled; by default every message is AI-generated.
 # Daily menu sheet (columns: date, lunch, tea). Accepts a Google Sheets share link or a CSV URL.
 MENU_SHEET_URL = os.getenv("MENU_SHEET_URL", "")
 
@@ -76,7 +65,6 @@ RAIN_THRESHOLD = int(os.getenv("RAIN_THRESHOLD", "50"))        # % chance that c
 
 # Never send scheduled break messages on Saturday/Sunday, regardless of SCHEDULE_DAYS.
 SKIP_WEEKENDS = os.getenv("SKIP_WEEKENDS", "true").lower() == "true"
-ALLOW_STATIC_FALLBACK = os.getenv("ALLOW_STATIC_FALLBACK", "false").lower() == "true"
 
 # GIFs attached to break messages. Override with comma-separated URLs in LUNCH_GIF_URLS / TEA_GIF_URLS,
 # Only curated links are used; unrestricted random GIF search is intentionally retired.
@@ -89,18 +77,6 @@ DEFAULT_GIFS = {
 }
 GIFS = {k: [u.strip() for u in os.getenv(f"{k.upper()}_GIF_URLS", "").split(",") if u.strip()] or v
         for k, v in DEFAULT_GIFS.items()}
-
-FALLBACKS = {
-    "lunch": [
-        "🍛 It's lunch o'clock, {team}! Close those tabs, grab your plate, and refuel. The bugs will still be here in an hour. 😄",
-        "🥗 Lunch break alert! {team}, your brain has requested snacks. Request approved. ✅",
-    ],
-    "tea": [
-        "☕ Tea time, {team}! Step away from the keyboard and sip something warm. 🫖",
-        "🍪 3:30 vibes: tea + biscuits + 10 minutes of not thinking about deadlines. Go go go, {team}!",
-    ],
-}
-
 
 def _menu_csv_url(url: str) -> str:
     m = re.search(r"docs\.google\.com/spreadsheets/d/([\w-]+)", url)
@@ -264,65 +240,20 @@ def post_announcement(message: str, title: str = "Announcement", important: bool
     return f"Announcement posted (HTTP {resp.status_code})"
 
 
-def draft_break(kind, now, item=None, weather=None):
-    """Compose only. This function cannot post, so previews use the live drafting path."""
-    from langchain_core.prompts import ChatPromptTemplate
-    style = persona.choose_style()
-    seed = persona.break_seed(kind)
-    if random.random() < 0.25:
-        seed = "Machanla, " + seed[0].lower() + seed[1:]
-    brief = persona.persona_brief(kind, now, item, weather, style=style)
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", "{brief}\nWrite one {kind} reminder, 5 to 28 words, at most two sentences. "
-         "Zero or one emoji, placed naturally. No signature, no em/en dashes. "
-         "Only name food present in this menu: {menu}. If absent, name no specific food. "
-         "The exact menu is appended separately, so don't list or paraphrase it. "
-         "Don't claim food is running out or ready early. Don't invent team events or reactions. "
-         "Avoid these canned phrases entirely: hey team, enjoy your meal, refuel, recharge, "
-         "perfect chance, perfect moment, cozy, lovely, well-deserved, treat yourselves. "
-         "No exclamation marks. No generic announcement voice. Never start by addressing the team. "
-         "Sound conversational and understated, like these ORIGINAL examples (do not copy): "
-         "Machanla, lunch. The tabs can stay open. / Fish buns for tea. Solid afternoon. / "
-         "A proper break sounds good about now. / Lunch deserves a little attention today. "
-         "Use this starting point verbatim or make a small natural improvement: {seed}. "
-         "Do not add machanla or aney unless the starting point includes it. "
-         "Reply with message text only. {retry}"),
-        ("human", "It is {kind} time on {today}. Write the reminder.")])
-    chain = prompt | make_llm(temperature=0.95)
-    rejected = []
-    for attempt in range(3):
-        text = chain.invoke({"brief": brief, "seed": seed, "kind": kind, "menu": item or "not available",
-            "today": now.strftime("%A, %d %B"),
-            "retry": "Rejected drafts (do not reuse their openings or ideas): " + repr(rejected) + ". Use a different sentence structure and a concrete observation about the actual menu." if attempt else ""}).content.strip().strip('"')
-        text = clean(strip_offmenu_emojis(text, allowed_emojis(kind, item)))
-        text = re.sub(r"\b(?:machan|mahan|mahanla|machanla)\b", "Machanla", text, flags=re.IGNORECASE)
-        if ("machanla" not in text.lower() and "aney" not in text.lower() or "Machanla" in seed) and text and not persona.repeated(text) and not any(phrase in text.lower() for phrase in ("hey team", "recharge", "refuel", "perfect chance", "perfect moment", "cozy", "lovely", "enjoy your meal")):
-            return text, style[0]
-        rejected.append(text)
-    return seed, style[0]  # A varied, grounded starting point if model rewrites fail quality checks.
+def draft_break(kind, now=None, item=None, weather=None):
+    """Compose only (never posts): a template line for lunch/tea."""
+    return templates.break_message(kind, item), "template"
 
 
-def generate_with_agent(kind: str) -> None:
-    """Draft first, then perform exactly one explicit send."""
+def run_break(kind: str) -> None:
+    """Pick a template, send exactly once, then remember it so it isn't repeated soon."""
+    log.info("Triggering %s message", kind)
     item = get_today_menu(kind)
-    message, style = draft_break(kind, datetime.now(ZoneInfo(TIMEZONE)), item, weather_now())
+    message, style = draft_break(kind, item=item)
     gif = pick_gif(kind)
     result = send_payload(break_payload(message, kind, item, gif))
     persona.remember(kind, message, style=style, gif_url=gif)
     log.info("%s message: %s", kind, result)
-
-
-def run_break(kind: str) -> None:
-    log.info("Triggering %s message", kind)
-    if OPENAI_API_KEY:
-        generate_with_agent(kind)
-        return
-    if not ALLOW_STATIC_FALLBACK:
-        raise RuntimeError(f"Could not generate {kind} message (set OPENAI_API_KEY)")
-    text = random.choice(FALLBACKS[kind]).format(team=TEAM_NAME)
-    gif = pick_gif(kind)
-    log.info(send_payload(break_payload(text, kind, get_today_menu(kind), gif)))
-    persona.remember(kind, text, style="fallback", gif_url=gif)
 
 
 def scheduled_break(kind: str) -> None:
@@ -346,57 +277,12 @@ def _post(url: str, text: str) -> str:
 
 MENU_LINES = [("breakfast", "🍳", "Breakfast"), ("lunch", "🍛", "Lunch"), ("tea", "☕", "Tea")]
 
-# What AMEXA should write for each extra message (the menu itself is always added by code, verbatim).
-TASKS = {
-    "morning": ("the morning hello. Open by introducing yourself casually, like 'AMEXA here' plus a good morning "
-                "to the team, then a few words to start the day. ONE short sentence, max 15 words. "
-                "Never name any food or drink and never mention the menu. "
-                "Question buttons (breakfast/lunch/tea/juice) are added below your message automatically."),
-    "friday": ("the Friday 4:30 PM nudge: remind the team, in a funny way, not to rush home yet. It's still "
-               "work time, finish strong, close the laptop properly, push the commit, don't sprint to the "
-               "parking lot. ONE very short sentence, max 10 words, playful, never preachy. "
-               "Do not mention any food or drink at all."),
-    "juice": ("the juice-time reminder: tell the team to grab their juice glass before it's gone. Today's juice "
-              "is: {item}. You may mention it by that exact name; don't name any other food or drink. "
-              "ONE very short sentence, max 10 words. Start with 🧃 and no other emojis. "
-              "The juice name is added below your message automatically."),
-}
-STATIC_TEXT = {
-    "morning": "☀️ AMEXA here. Good morning, {team}!",
-    "friday": "🏁 Easy there, {team}. It's only 4:30 on a Friday. Finish strong before you sprint home.",
-    "juice": "🧃 Juice time, {team}. Grab your glass before it's gone.",
-}
-
-
 def compose(kind: str, item: str = "") -> str:
-    """AMEXA writes a short in-character message for `kind` (morning/friday/juice)."""
-    if OPENAI_API_KEY:
-        try:
-            from langchain_core.prompts import ChatPromptTemplate
-            from langchain_openai import ChatOpenAI
-            now = datetime.now(ZoneInfo(TIMEZONE))
-            prompt = ChatPromptTemplate.from_messages([
-                ("system", "{persona}\n\nTask: write {task}\nTeam name: '{team}' (optional; if used, exactly). Today is {today}. "
-                           "Vibe: {vibe}. At most 1 emoji, never a food emoji. Never name any food. Keep it as short as possible. No hype words, no exclamation spam, never use em or en "
-                           "dashes. Don't sign the message or mention your own name. "
-                           "Reply with the message text only."),
-                ("human", "Write it now ({now})."),
-            ])
-            chain = prompt | make_llm(temperature=1.0)
-            text = chain.invoke({
-                "persona": persona.persona_brief(kind, now), "task": TASKS[kind].replace("{item}", item),
-                "team": TEAM_NAME,
-                "today": now.strftime("%A, %d %B"), "vibe": VIBE, "now": now.strftime("%I:%M %p"),
-            }).content.strip().strip('"')
-            text = strip_offmenu_emojis(text, [] if kind == "friday" else ["🧃"])
-            persona.remember(kind, text)
-            return text
-        except Exception:
-            log.exception("AI generation failed for %s", kind)
-    # The morning menu must always go out; the others follow ALLOW_STATIC_FALLBACK.
-    if kind != "morning" and not ALLOW_STATIC_FALLBACK:
-        raise RuntimeError(f"Could not generate {kind} message (set OPENAI_API_KEY)")
-    return STATIC_TEXT[kind].format(team=TEAM_NAME)
+    """A template message for `kind` (morning/friday/juice)."""
+    pool = {"morning": templates.MORNING, "friday": templates.FRIDAY, "juice": templates.JUICE}[kind]
+    text = templates.pick(pool, item=item, day=datetime.now(ZoneInfo(TIMEZONE)).strftime("%A"))
+    persona.remember(kind, text)
+    return text
 
 
 def menu_block():
@@ -650,18 +536,7 @@ def parse_time(value: str):
     return hour, minute
 
 
-def log_llm_config() -> None:
-    """Say which LLM provider/model is in use (key never logged), so misconfiguration is obvious."""
-    if not OPENAI_API_KEY:
-        log.warning("LLM: no API key set; AI messages are disabled")
-        return
-    provider = "Groq" if IS_GROQ else ("custom endpoint" if LLM_BASE_URL else "OpenAI")
-    log.info("LLM: %s, model %s, endpoint %s, key %s...", provider, OPENAI_MODEL,
-             LLM_BASE_URL or "https://api.openai.com/v1", OPENAI_API_KEY[:4])
-
-
 def schedule(background: bool = False):
-    log_llm_config()
     sched = (BackgroundScheduler if background else BlockingScheduler)(timezone=TIMEZONE)
     for kind, times in (("lunch", LUNCH_TIMES), ("tea", TEA_TIMES)):
         for t in time_list(times):
