@@ -1,5 +1,5 @@
 python-dotenv>=1.0
 requests>=2.31
 APScheduler>=3.10,<4
-fastapi>=0.110
+fastapi>=0.110,<=0.128.8  # newer fastapi imports opentelemetry.logs, which clashes with the platform-injected otel SDK
 uvicorn>=0.29
